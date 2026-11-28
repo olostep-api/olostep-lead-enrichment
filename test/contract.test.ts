@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { CREDITS_PER_REQUEST, estimateCredits, identifierKey, planRequests } from "@/lib/enrichment/contract"
+import { CREDITS_PER_REQUEST, estimateCredits, identifierKey, planRequests, refusedBeforeDispatch } from "@/lib/enrichment/contract"
 
 describe("request plan", () => {
   it("deduplicates by exact text after trimming, never by case or URL shape", () => {
@@ -29,5 +29,12 @@ describe("request plan", () => {
     expect(estimateCredits(rows)).toEqual({ rows: 25, requests: 20, duplicateRows: 5, blankRows: 0, credits: 20 * CREDITS_PER_REQUEST })
     expect(estimateCredits(rows, 7).requests).toBe(7)
     expect(estimateCredits(rows, 0).credits).toBe(0)
+  })
+})
+
+describe("failed start classification", () => {
+  it("treats only the route's own 400 refusal as 'nothing was sent'", () => {
+    expect(refusedBeforeDispatch(400)).toBe(true)
+    for (const status of [401, 429, 500, 502, 503, 504]) expect(refusedBeforeDispatch(status)).toBe(false)
   })
 })

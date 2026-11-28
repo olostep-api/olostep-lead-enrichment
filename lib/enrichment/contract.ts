@@ -45,6 +45,14 @@ export function identifierKey(identifier: unknown): string | null {
   return key.length > 0 ? key : null
 }
 
+/**
+ * True only when the route refused the run before streaming, so nothing was sent: it answers 400 for an invalid
+ * body or a missing key. Anything else (502/504 from a proxy, 5xx, a dropped connection) may come after dispatch.
+ */
+export function refusedBeforeDispatch(status: number): boolean {
+  return status === 400
+}
+
 export interface RequestPlan {
   /** One entry per paid request, in first-seen order: the trimmed identifier and every row it serves. */
   groups: Array<{ identifier: string; rowIds: string[] }>

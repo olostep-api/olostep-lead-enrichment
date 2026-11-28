@@ -245,6 +245,9 @@ export function FieldsStep({
                 requests (optional). Credits are estimated; Olostep does not report usage per request.
               </label>
             )}
+            {maxRequests === 0 && (
+              <p role="alert" className="mt-1 text-red-700">Set at least 1 request, or clear the limit, to start.</p>
+            )}
           </div>
         )}
 
@@ -260,7 +263,7 @@ export function FieldsStep({
           </div>
           <button
             onClick={onContinue}
-            disabled={selectedFields.length === 0 || isLoading}
+            disabled={selectedFields.length === 0 || isLoading || maxRequests === 0}
             className="flex items-center gap-2 px-6 py-3 bg-[#645bff] text-white rounded-lg font-medium hover:bg-[#4d44cc] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
           >
             Start Enrichment

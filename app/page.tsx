@@ -11,7 +11,7 @@ import { useEnrichment } from "@/lib/hooks/use-enrichment"
 import { useChat } from "@/lib/hooks/use-chat"
 import { handleSSEStream } from "@/lib/utils/sse-handler"
 import type { CSVRow, ActivityLog, SSEMessage } from "@/lib/types"
-import { estimateCredits, identifierKey, type EnrichRowInput, type RunSummary } from "@/lib/enrichment/contract"
+import { estimateCredits, identifierKey, refusedBeforeDispatch, type EnrichRowInput, type RunSummary } from "@/lib/enrichment/contract"
 
 export default function Home() {
   const enrichment = useEnrichment()
@@ -74,7 +74,7 @@ export default function Home() {
     const fields = enrichment.state.fields.map((f) => ({ id: f.id, name: f.name }))
     const rowIds = rows.map((row) => row.id)
     // Only an HTTP refusal proves nothing was dispatched: the server starts work as soon as it opens the stream.
-    let refusedBeforeDispatch = false
+    let refused = false
 
     try {
       const response = await fetch("/api/enrich", {
@@ -84,7 +84,7 @@ export default function Home() {
       })
 
       if (!response.ok) {
-        refusedBeforeDispatch = true
+        refused = refusedBeforeDispatch(response.status)
         const body = await response.json().catch(() => null)
         throw new Error(body?.error || `Enrichment request failed (HTTP ${response.status})`)
       }
@@ -105,7 +105,7 @@ export default function Home() {
       enrichment.completeEnrichment()
     } catch (error) {
       setRunError(error instanceof Error ? error.message : "Failed to start enrichment")
-      enrichment.finalizeRows(rowIds, refusedBeforeDispatch ? "not_started" : "uncertain")
+      enrichment.finalizeRows(rowIds, refused ? "not_started" : "uncertain")
       enrichment.completeEnrichment()
     } finally {
       runningRef.current = false
