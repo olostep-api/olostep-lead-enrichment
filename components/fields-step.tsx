@@ -3,6 +3,7 @@
 import { useState } from "react"
 import { ChevronRight, Plus, X, Loader2 } from "lucide-react"
 import type { EnrichmentField } from "@/lib/types"
+import type { CreditEstimate } from "@/lib/enrichment/contract"
 import AnimatedGradientText from "./animated-gradient-text"
 
 interface FieldsStepProps {
@@ -13,6 +14,11 @@ interface FieldsStepProps {
   onContinue: () => void
   geminiKey: string
   isLoading?: boolean
+  /** Shown before the run starts: one Answers request per unique identifier. */
+  estimate?: CreditEstimate
+  /** Optional cap on paid requests for this run; undefined = no cap. */
+  maxRequests?: number
+  onMaxRequestsChange?: (value: number | undefined) => void
 }
 
 export function FieldsStep({
@@ -23,6 +29,9 @@ export function FieldsStep({
   onContinue,
   geminiKey,
   isLoading = false,
+  estimate,
+  maxRequests,
+  onMaxRequestsChange,
 }: FieldsStepProps) {
   const [customInput, setCustomInput] = useState("")
   const [isGenerating, setIsGenerating] = useState(false)
@@ -199,6 +208,43 @@ export function FieldsStep({
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {estimate && selectedFields.length > 0 && (
+          <div className="mt-10 w-full rounded-lg border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-700" aria-live="polite">
+            <p>
+              <span className="font-semibold text-gray-900">
+                Estimated cost: {estimate.requests} Answers request{estimate.requests !== 1 ? "s" : ""} ≈ {estimate.credits.toLocaleString()} credits
+              </span>{" "}
+              — one request per unique identifier, carrying all {selectedFields.length} field{selectedFields.length !== 1 ? "s" : ""}.
+            </p>
+            {(estimate.duplicateRows > 0 || estimate.blankRows > 0) && (
+              <p className="mt-1 text-gray-600">
+                {estimate.duplicateRows > 0 && `${estimate.duplicateRows} duplicate row${estimate.duplicateRows !== 1 ? "s" : ""} reuse a result. `}
+                {estimate.blankRows > 0 && `${estimate.blankRows} row${estimate.blankRows !== 1 ? "s" : ""} with an empty identifier will be skipped.`}
+              </p>
+            )}
+            {onMaxRequestsChange && (
+              <label className="mt-2 flex items-center gap-2 text-gray-700">
+                Stop after
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  inputMode="numeric"
+                  value={maxRequests ?? ""}
+                  placeholder="no limit"
+                  onChange={(event) => {
+                    const value = event.target.value === "" ? undefined : Math.max(0, Math.floor(Number(event.target.value)))
+                    onMaxRequestsChange(value === undefined || Number.isNaN(value) ? undefined : value)
+                  }}
+                  className="w-28 rounded border border-gray-300 px-2 py-1"
+                  aria-label="Maximum Answers requests for this run"
+                />
+                requests (optional). Credits are estimated; Olostep does not report usage per request.
+              </label>
+            )}
           </div>
         )}
 

@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { UploadStep } from "@/components/upload-step"
 import { ConfigureStep } from "@/components/configure-step"
 import { FieldsStep } from "@/components/fields-step"
@@ -10,7 +10,8 @@ import { ExportButton } from "@/components/export-button"
 import { useEnrichment } from "@/lib/hooks/use-enrichment"
 import { useChat } from "@/lib/hooks/use-chat"
 import { handleSSEStream } from "@/lib/utils/sse-handler"
-import type { CSVRow, ActivityLog } from "@/lib/types"
+import type { CSVRow, ActivityLog, SSEMessage } from "@/lib/types"
+import { estimateCredits, identifierKey, type EnrichRowInput, type RunSummary } from "@/lib/enrichment/contract"
 
 export default function Home() {
   const enrichment = useEnrichment()
@@ -33,87 +34,93 @@ export default function Home() {
     }
   }
 
-  const handleStartEnrichment = async () => {
-    if (!enrichment.state.selectedColumn || enrichment.state.fields.length === 0) return
+  // Synchronous guard: a double click must never start a second paid run.
+  const runningRef = useRef(false)
+  const [maxRequests, setMaxRequests] = useState<number | undefined>(undefined)
+  const [summary, setSummary] = useState<RunSummary | null>(null)
+  const [runError, setRunError] = useState<string | null>(null)
+  const [retryConfirming, setRetryConfirming] = useState(false)
 
-    enrichment.startEnrichment()
+  const allRows = (): EnrichRowInput[] =>
+    enrichment.state.csvData.map((row) => ({ id: row.id, identifier: row.data[enrichment.state.selectedColumn!] ?? "" }))
 
-    const rows = enrichment.state.csvData.map((row) => ({
-      id: row.id,
-      identifier: row.data[enrichment.state.selectedColumn!],
-    }))
+  const logEvent = (message: SSEMessage) => {
+    if (!message.rowId) return
+    // The activity log names a finished row "completed".
+    const event = {
+      timestamp: new Date(),
+      type: (message.type === "result" ? "completed" : message.type) as ActivityLog["events"][number]["type"],
+      message: message.type === "error" ? message.error || message.message || "Error" : message.message || "",
+      fieldName: message.fieldName,
+    }
+    setActivityLogs((prev) => {
+      const existing = prev.find((log) => log.rowId === message.rowId)
+      if (!existing) return [...prev, { rowId: message.rowId!, events: [event] }]
+      return prev.map((log) => (log.rowId === message.rowId ? { ...log, events: [...log.events, event] } : log))
+    })
+  }
 
-    const fields = enrichment.state.fields.map((f) => ({
-      id: f.id,
-      name: f.name,
-    }))
+  /** Runs the given rows (all rows by default). Used by Start and by the explicit manual retry. */
+  const runEnrichment = async (rows: EnrichRowInput[], retry = false) => {
+    if (runningRef.current) return
+    if (!enrichment.state.selectedColumn || enrichment.state.fields.length === 0 || rows.length === 0) return
+    runningRef.current = true
+    setSummary(null)
+    setRunError(null)
+    setRetryConfirming(false)
+    if (retry) enrichment.prepareRetry(rows.map((row) => row.id))
+    else enrichment.startEnrichment()
+
+    const fields = enrichment.state.fields.map((f) => ({ id: f.id, name: f.name }))
+    const rowIds = rows.map((row) => row.id)
+    // Only an HTTP refusal proves nothing was dispatched: the server starts work as soon as it opens the stream.
+    let refusedBeforeDispatch = false
 
     try {
       const response = await fetch("/api/enrich", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rows, fields, api_key: enrichment.state.apiKey }),
+        body: JSON.stringify({ rows, fields, api_key: enrichment.state.apiKey, ...(maxRequests !== undefined ? { max_requests: maxRequests } : {}) }),
       })
 
-      if (!response.ok) throw new Error("Enrichment request failed")
+      if (!response.ok) {
+        refusedBeforeDispatch = true
+        const body = await response.json().catch(() => null)
+        throw new Error(body?.error || `Enrichment request failed (HTTP ${response.status})`)
+      }
 
       await handleSSEStream(
         response,
         (message) => {
           enrichment.updateResult(message)
-
-          if (message.rowId) {
-            setActivityLogs((prev) => {
-              const existing = prev.find((log) => log.rowId === message.rowId)
-              if (!existing) {
-                return [
-                  ...prev,
-                  {
-                    rowId: message.rowId,
-                    events: [
-                      {
-                        timestamp: new Date(),
-                        type: message.type as any,
-                        message: message.message || "",
-                        fieldName: message.fieldName,
-                      },
-                    ],
-                  },
-                ]
-              }
-
-              return prev.map((log) => {
-                if (log.rowId === message.rowId) {
-                  return {
-                    ...log,
-                    events: [
-                      ...log.events,
-                      {
-                        timestamp: new Date(),
-                        type: message.type as any,
-                        message: message.message || "",
-                        fieldName: message.fieldName,
-                      },
-                    ],
-                  }
-                }
-                return log
-              })
-            })
-          }
+          logEvent(message)
         },
-        (error) => {
-          console.error("Enrichment error:", error)
-        },
-        () => {
-          enrichment.completeEnrichment()
+        (error) => setRunError(error),
+        (runSummary) => {
+          if (runSummary) setSummary(runSummary)
         },
       )
-    } catch (error) {
-      console.error("Failed to start enrichment:", error)
+      // Only after the stream has fully ended: a cut stream can leave rows without an outcome, so close them.
+      enrichment.finalizeRows(rowIds, "uncertain")
       enrichment.completeEnrichment()
+    } catch (error) {
+      setRunError(error instanceof Error ? error.message : "Failed to start enrichment")
+      enrichment.finalizeRows(rowIds, refusedBeforeDispatch ? "not_started" : "uncertain")
+      enrichment.completeEnrichment()
+    } finally {
+      runningRef.current = false
     }
   }
+
+  const handleStartEnrichment = () => runEnrichment(allRows())
+
+  // Rows that failed for a reason a retry can fix. Blank identifiers are never sent, so they are not retried.
+  const failedRows = allRows().filter((row) => {
+    const result = enrichment.state.results.get(row.id)
+    // Decided by the identifier itself, not by the error code: a blank row is never sent, whatever closed it.
+    return result?.status === "error" && identifierKey(row.identifier) !== null
+  })
+  const retryEstimate = estimateCredits(failedRows, maxRequests)
 
   const handleSendMessage = async (message: string, geminiKey: string) => {
     const sampleData = enrichment.state.csvData.slice(0, 3).map((row) => {
@@ -155,6 +162,9 @@ export default function Home() {
         onContinue={handleStartEnrichment}
         geminiKey={enrichment.state.geminiKey}
         isLoading={false}
+        estimate={estimateCredits(allRows(), maxRequests)}
+        maxRequests={maxRequests}
+        onMaxRequestsChange={setMaxRequests}
       />
     )
   }
@@ -171,8 +181,42 @@ export default function Home() {
               <h1 className="text-2xl font-bold text-gray-900">Olostep Enrich</h1>
               <p className="text-sm text-gray-600 mt-1">
                 {enrichment.state.csvData.length} rows • {enrichment.state.fields.length} fields
+                {summary && (
+                  <>
+                    {" "}• {summary.requests} Answers request{summary.requests !== 1 ? "s" : ""} sent (≈ {summary.estimatedCredits.toLocaleString()} credits, estimated)
+                    {summary.rowsFailed > 0 && ` • ${summary.rowsFailed} failed`}
+                    {summary.rowsNotStarted > 0 && ` • ${summary.rowsNotStarted} not started`}
+                    {summary.stoppedReason && ` • stopped: ${summary.stoppedReason.replace("_", " ")}`}
+                  </>
+                )}
               </p>
+              {runError && (
+                <p role="alert" className="text-sm text-red-700 mt-1">
+                  {runError}
+                </p>
+              )}
             </div>
+            {!enrichment.state.isProcessing && failedRows.length > 0 && (
+              <div className="flex items-center gap-2">
+                {retryConfirming ? (
+                  <>
+                    <span className="text-sm text-gray-700">
+                      Retry {failedRows.length} row{failedRows.length !== 1 ? "s" : ""}: up to {retryEstimate.requests} request{retryEstimate.requests !== 1 ? "s" : ""} ≈ {retryEstimate.credits.toLocaleString()} credits. Rows marked “may have been billed” can be charged again.
+                    </span>
+                    <button type="button" onClick={() => runEnrichment(failedRows, true)} className="px-3 py-2 rounded-lg bg-[#645bff] text-white text-sm font-medium hover:bg-[#4d44cc]">
+                      Confirm retry
+                    </button>
+                    <button type="button" onClick={() => setRetryConfirming(false)} className="px-3 py-2 rounded-lg border border-gray-300 text-sm">
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" onClick={() => setRetryConfirming(true)} className="px-3 py-2 rounded-lg border border-gray-300 text-sm font-medium hover:bg-gray-50">
+                    Retry failed rows ({failedRows.length})
+                  </button>
+                )}
+              </div>
+            )}
             <ExportButton
               csvData={enrichment.state.csvData}
               fields={enrichment.state.fields}

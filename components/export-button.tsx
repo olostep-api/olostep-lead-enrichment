@@ -3,6 +3,7 @@
 import { Download, Loader2 } from "lucide-react"
 import { useState } from "react"
 import { downloadCSV } from "@/lib/utils/csv-parser"
+import { exportRecord } from "@/lib/utils/export-record"
 import type { CSVRow, EnrichmentField, EnrichmentResult } from "@/lib/types"
 
 interface ExportButtonProps {
@@ -21,10 +22,7 @@ export function ExportButton({ csvData, fields, selectedColumn, results, isProce
     try {
       const exportData = csvData.map((row) => {
         const result = results.get(row.id)
-        return {
-          [selectedColumn]: row.data[selectedColumn],
-          ...result?.enrichments,
-        }
+        return exportRecord(row, selectedColumn, fields, result)
       })
 
       downloadCSV(exportData, `enriched-data-${new Date().toISOString().split("T")[0]}.csv`)
@@ -38,10 +36,7 @@ export function ExportButton({ csvData, fields, selectedColumn, results, isProce
     try {
       const exportData = csvData.map((row) => {
         const result = results.get(row.id)
-        return {
-          [selectedColumn]: row.data[selectedColumn],
-          ...result?.enrichments,
-        }
+        return exportRecord(row, selectedColumn, fields, result)
       })
 
       const json = JSON.stringify(exportData, null, 2)
