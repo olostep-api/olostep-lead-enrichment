@@ -1,4 +1,9 @@
 import { NextResponse } from "next/server"
+import {
+  CREDITS_PER_REQUEST, MAX_CONCURRENT_REQUESTS, MAX_FIELDS, planRequests,
+  type EnrichEvent, type EnrichRequestBody, type RowErrorCode, type RunSummary,
+} from "@/lib/enrichment/contract"
+import { requestAnswers } from "@/lib/enrichment/answers"
 
 export const runtime = "nodejs"
 export const maxDuration = 300
@@ -6,284 +11,99 @@ export const dynamic = "force-dynamic"
 
 const OLOSTEP_API_KEY = process.env.OLOSTEP_API_KEY
 
-interface EnrichRequest {
-  rows: Array<{ id: string; identifier: string }>
-  fields: Array<{ id: string; name: string }>
-  api_key?: string
-}
-
-async function fetchWithRetry(url: string, options: RequestInit, maxRetries = 3): Promise<Response> {
-  let lastError: Error | null = null
-
-  for (let i = 0; i < maxRetries; i++) {
-    try {
-      const controller = new AbortController()
-      const timeoutId = setTimeout(() => controller.abort(), 90000) // 90s timeout
-
-      const response = await fetch(url, {
-        ...options,
-        signal: controller.signal,
-      })
-
-      clearTimeout(timeoutId)
-
-      if (response.ok) return response
-
-      // Retry on 429 (rate limit) or 5xx errors
-      if ((response.status === 429 || response.status >= 500) && i < maxRetries - 1) {
-        const delay = Math.pow(2, i) * 1000
-        await new Promise((resolve) => setTimeout(resolve, delay))
-        continue
-      }
-
-      return response
-    } catch (error: any) {
-      lastError = error
-      
-      if (i < maxRetries - 1) {
-        const delay = Math.pow(2, i) * 1000
-        await new Promise((resolve) => setTimeout(resolve, delay))
-        continue
-      }
-    }
-  }
-
-  throw lastError || new Error("Max retries exceeded")
+function validBody(body: unknown): body is EnrichRequestBody {
+  if (!body || typeof body !== "object") return false
+  const { rows, fields, max_requests, api_key } = body as EnrichRequestBody
+  return Array.isArray(rows) && rows.every((row) => row &&
+    typeof row.id === "string" && row.id.trim().length > 0 &&
+    (row.identifier === undefined || typeof row.identifier === "string")) &&
+    Array.isArray(fields) && fields.length >= 1 && fields.length <= MAX_FIELDS &&
+    fields.every((field) => field && typeof field.id === "string" && field.id.trim().length > 0 && typeof field.name === "string") &&
+    new Set(fields.map((field) => field.id)).size === fields.length &&
+    (max_requests === undefined || (Number.isInteger(max_requests) && max_requests >= 0)) &&
+    (api_key === undefined || typeof api_key === "string")
 }
 
 export async function POST(request: Request) {
+  let body: unknown
   try {
-    const { rows, fields, api_key }: EnrichRequest = await request.json()
-    const apiKey = api_key || OLOSTEP_API_KEY
+    body = await request.json()
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 })
+  }
+  if (!validBody(body)) return NextResponse.json({ error: "Invalid enrichment request" }, { status: 400 })
+  const { rows, fields, api_key, max_requests } = body
+  const apiKey = api_key || OLOSTEP_API_KEY
+  if (!apiKey) return NextResponse.json({ error: "API key required" }, { status: 400 })
 
-    if (!apiKey) {
-      return NextResponse.json({ error: "API key required" }, { status: 400 })
-    }
-
-    const encoder = new TextEncoder()
-    const stream = new ReadableStream({
-      async start(controller) {
+  const plan = planRequests(rows)
+  const encoder = new TextEncoder()
+  let disconnect = () => {}
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const summary: RunSummary = { requests: 0, estimatedCredits: 0, rowsCompleted: 0, rowsFailed: 0, rowsNotStarted: 0 }
+      let writable = true
+      // Disconnect stops dispatch only: paid attempts already in flight must finish.
+      disconnect = () => { summary.stoppedReason = "disconnected" }
+      request.signal.addEventListener("abort", disconnect)
+      if (request.signal.aborted) disconnect()
+      const emit = (event: EnrichEvent) => {
+        if (!writable) return
         try {
-          const MAX_CONCURRENT = 20 // Increased from 5 to 20
-          
-          const enrichmentsMap = new Map<string, Record<string, any>>()
-          const completedFieldsMap = new Map<string, Set<string>>()
-          let isClosed = false
-
-          // Initialize maps for all rows
-          rows.forEach((row) => {
-            enrichmentsMap.set(row.id, {})
-            completedFieldsMap.set(row.id, new Set())
-          })
-
-          // Create all API call tasks upfront
-          const allTasks = rows.flatMap((row) =>
-            fields.map((field) => ({
-              row,
-              field,
-            }))
-          )
-
-          console.log(`Processing ${allTasks.length} total tasks with concurrency ${MAX_CONCURRENT}`)
-
-          // Send initial processing messages
-          rows.forEach((row) => {
-            if (!isClosed) {
-              try {
-                controller.enqueue(
-                  encoder.encode(
-                    `data: ${JSON.stringify({
-                      type: "processing",
-                      rowId: row.id,
-                      message: `Starting enrichment for ${row.identifier}`,
-                    })}\n\n`,
-                  ),
-                )
-              } catch (e) {
-                isClosed = true
-              }
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))
+        } catch {
+          writable = false
+          disconnect()
+        }
+      }
+      const fail = (rowId: string, code: RowErrorCode, message: string) => {
+        if (code === "not_started") summary.rowsNotStarted++
+        else summary.rowsFailed++
+        emit({ type: "error", rowId, code, error: message, message })
+      }
+      try {
+        for (const row of rows) emit({ type: "processing", rowId: row.id, message: `Starting enrichment for ${row.identifier ?? ""}` })
+        for (const rowId of plan.blankRowIds) fail(rowId, "blank_identifier", "No identifier was provided.")
+        let next = 0
+        const worker = async () => {
+          while (next < plan.groups.length && !summary.stoppedReason) {
+            if (max_requests !== undefined && summary.requests >= max_requests) {
+              summary.stoppedReason = "max_requests"
+              break
             }
-          })
-
-          // Process tasks in batches with concurrency limit
-          for (let i = 0; i < allTasks.length; i += MAX_CONCURRENT) {
-            const batch = allTasks.slice(i, i + MAX_CONCURRENT)
-            const batchNum = Math.floor(i / MAX_CONCURRENT) + 1
-            const totalBatches = Math.ceil(allTasks.length / MAX_CONCURRENT)
-
-            console.log(`Processing batch ${batchNum}/${totalBatches} (${batch.length} tasks)`)
-
-            await Promise.all(
-              batch.map(async ({ row, field }) => {
-                try {
-                  const task = `What is the ${field.name} for ${row.identifier}?`
-
-                  console.log(`Fetching ${field.name} for ${row.identifier}`)
-
-                  const response = await fetchWithRetry(
-                    "https://api.olostep.com/v1/answers",
-                    {
-                      method: "POST",
-                      headers: {
-                        Authorization: `Bearer ${apiKey}`,
-                        "Content-Type": "application/json",
-                      },
-                      body: JSON.stringify({
-                        task,
-                        json: { [field.id]: field.name },
-                      }),
-                    },
-                    3,
-                  )
-
-                  if (!response.ok) {
-                    console.error(`API error for ${field.name} on ${row.identifier}: ${response.status}`)
-                    const enrichments = enrichmentsMap.get(row.id)!
-                    enrichments[field.id] = null
-                    completedFieldsMap.get(row.id)!.add(field.id)
-                  } else {
-                    const data = await response.json()
-
-                    if (data.result?.json_content) {
-                      const jsonData = JSON.parse(data.result.json_content)
-                      const enrichments = enrichmentsMap.get(row.id)!
-                      enrichments[field.id] = jsonData[field.id] || null
-                      completedFieldsMap.get(row.id)!.add(field.id)
-
-                      console.log(`✓ Got ${field.name} for ${row.identifier}`)
-
-                      if (jsonData[field.id] && !isClosed) {
-                        try {
-                          controller.enqueue(
-                            encoder.encode(
-                              `data: ${JSON.stringify({
-                                type: "field_complete",
-                                rowId: row.id,
-                                fieldName: field.name,
-                                message: `Found ${field.name}: ${String(jsonData[field.id]).substring(0, 50)}`,
-                              })}\n\n`,
-                            ),
-                          )
-                        } catch (e) {
-                          isClosed = true
-                        }
-                      }
-                    } else {
-                      const enrichments = enrichmentsMap.get(row.id)!
-                      enrichments[field.id] = null
-                      completedFieldsMap.get(row.id)!.add(field.id)
-                    }
-                  }
-
-                  // Check if all fields for this row are complete
-                  const completedFields = completedFieldsMap.get(row.id)!
-                  if (completedFields.size === fields.length && !isClosed) {
-                    const enrichments = enrichmentsMap.get(row.id)!
-                    try {
-                      controller.enqueue(
-                        encoder.encode(
-                          `data: ${JSON.stringify({
-                            type: "result",
-                            rowId: row.id,
-                            enrichments,
-                            message: `Completed enrichment for ${row.identifier}`,
-                          })}\n\n`,
-                        ),
-                      )
-                    } catch (e) {
-                      isClosed = true
-                    }
-                  }
-                } catch (error: any) {
-                  console.error(`Fatal error for ${field.name} on ${row.identifier}:`, error.message)
-                  const enrichments = enrichmentsMap.get(row.id)!
-                  enrichments[field.id] = null
-                  completedFieldsMap.get(row.id)!.add(field.id)
-
-                  // Send error notification
-                  if (!isClosed) {
-                    try {
-                      controller.enqueue(
-                        encoder.encode(
-                          `data: ${JSON.stringify({
-                            type: "error",
-                            rowId: row.id,
-                            fieldName: field.name,
-                            message: `Failed to fetch ${field.name}: ${error.message}`,
-                          })}\n\n`,
-                        ),
-                      )
-                    } catch (e) {
-                      isClosed = true
-                    }
-                  }
-
-                  // Still check if row is complete
-                  const completedFields = completedFieldsMap.get(row.id)!
-                  if (completedFields.size === fields.length && !isClosed) {
-                    const enrichments = enrichmentsMap.get(row.id)!
-                    try {
-                      controller.enqueue(
-                        encoder.encode(
-                          `data: ${JSON.stringify({
-                            type: "result",
-                            rowId: row.id,
-                            enrichments,
-                            message: `Completed enrichment for ${row.identifier}`,
-                          })}\n\n`,
-                        ),
-                      )
-                    } catch (e) {
-                      isClosed = true
-                    }
+            const group = plan.groups[next++]
+            summary.requests++
+            const outcome = await requestAnswers(group.identifier, fields, apiKey)
+            if ("code" in outcome) {
+              if (outcome.stoppedReason && summary.stoppedReason !== "disconnected") summary.stoppedReason = outcome.stoppedReason
+              for (const rowId of group.rowIds) fail(rowId, outcome.code, outcome.message)
+            } else {
+              for (const rowId of group.rowIds) {
+                for (const field of fields) {
+                  if (outcome.enrichments[field.id] !== null) {
+                    emit({ type: "field_complete", rowId, fieldName: field.name, message: `Found ${field.name}: ${String(outcome.enrichments[field.id]).substring(0, 50)}` })
                   }
                 }
-              }),
-            )
-
-            // No delay between batches - removed the 500ms wait
-          }
-
-          console.log("All batches completed")
-          if (!isClosed) {
-            try {
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "complete" })}\n\n`))
-            } catch (e) {
-              console.log("Controller already closed on complete")
+                summary.rowsCompleted++
+                emit({ type: "result", rowId, enrichments: outcome.enrichments, message: `Completed enrichment for ${group.identifier}` })
+              }
             }
           }
-        } catch (error: any) {
-          console.error("Fatal stream error:", error)
-          try {
-            controller.enqueue(
-              encoder.encode(
-                `data: ${JSON.stringify({
-                  type: "error",
-                  error: error.message,
-                })}\n\n`,
-              ),
-            )
-          } catch (e) {
-            console.log("Controller already closed on error")
-          }
-        } finally {
-          try {
-            controller.close()
-          } catch (e) {
-            // Already closed
-          }
         }
-      },
-    })
-
-    return new Response(stream, {
-      headers: {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      },
-    })
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 })
-  }
+        await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_REQUESTS, plan.groups.length) }, worker))
+        for (const group of plan.groups.slice(next)) {
+          for (const rowId of group.rowIds) fail(rowId, "not_started", "Request was not started.")
+        }
+        summary.estimatedCredits = summary.requests * CREDITS_PER_REQUEST
+        emit({ type: "complete", summary })
+      } finally {
+        request.signal.removeEventListener("abort", disconnect)
+        try { controller.close() } catch { /* The reader may already have disconnected. */ }
+      }
+    },
+    cancel() { disconnect() },
+  })
+  return new Response(stream, {
+    headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" },
+  })
 }
