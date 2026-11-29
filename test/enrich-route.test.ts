@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { POST } from "@/app/api/enrich/route"
 import type { EnrichEvent } from "@/lib/enrichment/contract"
+import { applyEnrichmentMessage } from "@/lib/hooks/enrichment-reducer"
+import { exportRecord } from "@/lib/utils/export-record"
+import { convertToCSV } from "@/lib/utils/csv-parser"
+import type { EnrichmentResult } from "@/lib/types"
 
 const fields = [{ id: "company", name: "Company" }]
 const rows = (count: number) => Array.from({ length: count }, (_, i) => ({ id: `r${i}`, identifier: `company${i}.example` }))
@@ -132,6 +136,7 @@ describe("enrichment route", () => {
     const messages = await events(await POST(request(input())))
     expect(messages[1]).toMatchObject({ type: "error", code: status >= 500 ? "uncertain" : "rejected" })
     if (status >= 500) expect(messages[1]).toMatchObject({ message: expect.stringMatching(/may have been billed.*retry.*manually/i) })
+    else expect(messages[1]).toMatchObject({ message: expect.stringContaining("Billing could not be confirmed") })
     expect(fetch).toHaveBeenCalledTimes(1)
     expect(summary(messages)).toMatchObject({ requests: 1, estimatedCredits: 20, rowsFailed: 1 })
     checkOrder(messages, ["r0"])
@@ -170,6 +175,73 @@ describe("enrichment route", () => {
     expect(JSON.stringify(messages)).not.toContain("private upstream details")
   })
 
+  it.each(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "UND_ERR_SOCKET", "CERT_HAS_EXPIRED"])("reports only allowlisted transport code %s with uncertain billing", async (code) => {
+    vi.mocked(fetch).mockRejectedValueOnce(Object.assign(new TypeError("private transport details"), {
+      cause: { code, message: "secret URL and headers" },
+    }))
+    const messages = await events(await POST(request(input())))
+    expect(messages[1]).toMatchObject({ code: "uncertain", message: expect.stringContaining(code) })
+    expect(messages[1]).toMatchObject({ message: expect.stringMatching(/may have been billed.*retry.*manually/i) })
+    expect(JSON.stringify(messages)).not.toContain("private transport details")
+    expect(JSON.stringify(messages)).not.toContain("secret URL and headers")
+    expect(JSON.stringify(messages)).not.toContain("nothing was sent")
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(summary(messages)).toMatchObject({ requests: 1, estimatedCredits: 20 })
+  })
+
+  it.each(["PRIVATE_TOKEN_ABC123", "ENOTFOUND secret", undefined])("drops arbitrary transport code %#", async (code) => {
+    vi.mocked(fetch).mockRejectedValueOnce(Object.assign(new Error("private cause text"), { cause: { code } }))
+    const messages = await events(await POST(request(input())))
+    const failure = messages.find(event => event.type === "error")!
+    expect(failure).toMatchObject({ code: "uncertain", message: expect.stringContaining("network") })
+    expect(JSON.stringify(messages)).not.toContain("private cause text")
+    if(code) expect(JSON.stringify(messages)).not.toContain(code)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it("classifies a reset during a successful response body as uncertain, never malformed or free", async () => {
+    const body = new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"result":'))
+      controller.error(Object.assign(new TypeError("private body failure"), { cause: { code: "ECONNRESET" } }))
+    } })
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(body, { status: 200 }))
+    const messages = await events(await POST(request(input())))
+    expect(messages[1]).toMatchObject({ code: "uncertain", message: expect.stringContaining("ECONNRESET") })
+    expect(JSON.stringify(messages)).not.toContain("private body failure")
+    expect(summary(messages)).toMatchObject({ requests: 1, rowsFailed: 1, estimatedCredits: 20 })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it("shares duplicate results through the table's row reducer and CSV/JSON export without another request", async () => {
+    const csvRows = [
+      { id: "original", data: { domain: "duplicate.example" } },
+      { id: "duplicate", data: { domain: " duplicate.example " } },
+      { id: "blank", data: { domain: "" } },
+    ]
+    const selected = [
+      { id: "description", name: "Description", isPreset: false },
+      { id: "industry", name: "Industry", isPreset: true },
+      { id: "hq", name: "Headquarters", isPreset: false },
+    ]
+    const values = { description: "Fictional robotics", industry: "Robotics", hq: "Example City" }
+    vi.mocked(fetch).mockResolvedValueOnce(success(values))
+    const messages = await events(await POST(request(input({
+      rows: csvRows.map(row => ({ id: row.id, identifier: row.data.domain })), fields: selected, max_requests: 1,
+    }))))
+    const results = messages.reduce((acc,event) => applyEnrichmentMessage(acc,event), new Map<string,EnrichmentResult>())
+    expect(results.get("original")).toMatchObject({ status: "completed", enrichments: values })
+    expect(results.get("duplicate")).toMatchObject({ status: "completed", enrichments: values })
+    expect(results.get("blank")).toMatchObject({ status: "error", errorCode: "blank_identifier" })
+    const exported = csvRows.map(row => exportRecord(row,"domain",selected,results.get(row.id)))
+    expect(exported[1]).toEqual({ domain: " duplicate.example ", ...values })
+    expect(JSON.parse(JSON.stringify(exported))[1]).toEqual(exported[1])
+    const csv = convertToCSV(exported)
+    expect(csv.match(/Fictional robotics/g)).toHaveLength(2)
+    expect(csv.match(/Example City/g)).toHaveLength(2)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(summary(messages)).toMatchObject({ requests: 1, rowsCompleted: 2, rowsFailed: 1, estimatedCredits: 20 })
+  })
+
   it.each(["fetch", "body"])("times out %s after 90 seconds without retry", async (phase) => {
     vi.useFakeTimers()
     const pending = new Promise<Response>(() => {})
@@ -181,7 +253,7 @@ describe("enrichment route", () => {
     expect(vi.getTimerCount()).toBe(1)
     await vi.advanceTimersByTimeAsync(1)
     const messages = await messagesPromise
-    expect(messages[1]).toMatchObject({ code: "uncertain" })
+    expect(messages[1]).toMatchObject({ code: "uncertain", message: expect.stringContaining("timed out") })
     expect(fetch).toHaveBeenCalledTimes(1)
     expect(vi.mocked(fetch).mock.calls[0][1]?.signal?.aborted).toBe(true)
     expect(vi.getTimerCount()).toBe(0)

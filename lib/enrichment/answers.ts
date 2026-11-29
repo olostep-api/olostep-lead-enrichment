@@ -6,6 +6,22 @@ type Outcome =
 
 const UNCERTAIN = "The request may have been billed. You can retry it manually."
 
+// Only known transport codes may enter user-facing messages. Never include error messages, URLs or headers.
+const TRANSPORT_CODES = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EPIPE",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET",
+  "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID",
+])
+
+function networkMessage(error: unknown): string {
+  const candidate = (error as { cause?: { code?: unknown } } | null)?.cause?.code
+  const code = typeof candidate === "string" && TRANSPORT_CODES.has(candidate) ? candidate : null
+  const hint = code === "ENOTFOUND" || code === "EAI_AGAIN"
+    ? "Check this server's DNS or network access."
+    : "Check this server's network, proxy or certificate settings."
+  return `Could not complete the Answers request${code ? ` (${code})` : ""}. ${hint} ${UNCERTAIN}`
+}
+
 /** One paid attempt, with a deadline covering both fetch and the response body. */
 export async function requestAnswers(identifier: string, fields: EnrichFieldInput[], apiKey: string): Promise<Outcome> {
   const controller = new AbortController()
@@ -33,11 +49,13 @@ export async function requestAnswers(identifier: string, fields: EnrichFieldInpu
           : response.status === 402 ? "payment_required"
           : response.status === 429 ? "rate_limited" : undefined
         return response.status >= 500
-          ? { code: "uncertain", message: UNCERTAIN }
-          : { code: "rejected", message: `Answers rejected the request (HTTP ${response.status}).`, stoppedReason }
+          ? { code: "uncertain", message: `Answers returned HTTP ${response.status}. ${UNCERTAIN}` }
+          : { code: "rejected", message: `Answers rejected the request (HTTP ${response.status}). Billing could not be confirmed; retry only manually.`, stoppedReason }
       }
+      // A body transfer failure is uncertain; only a fully received but invalid body is malformed.
+      const text = await response.text()
       try {
-        const data = await response.json()
+        const data = JSON.parse(text)
         const content: unknown = JSON.parse(data.result.json_content)
         if (content === null || typeof content !== "object" || Array.isArray(content)) throw new Error("Expected object")
         return {
@@ -49,8 +67,10 @@ export async function requestAnswers(identifier: string, fields: EnrichFieldInpu
         return { code: "malformed", message: "Answers returned an unreadable result; treat this request as billed." }
       }
     })()])
-  } catch {
-    return { code: "uncertain", message: UNCERTAIN }
+  } catch (error) {
+    return { code: "uncertain", message: controller.signal.aborted
+      ? `Answers timed out before a complete response arrived. ${UNCERTAIN}`
+      : networkMessage(error) }
   } finally {
     clearTimeout(timer)
   }

@@ -99,8 +99,9 @@ export function estimateCredits(rows: readonly EnrichRowInput[], maxRequests?: n
 }
 
 /**
- * Why a row did not get a result. `uncertain` = the request was sent and may have been billed; the others
- * were not billed by this run, except `malformed` (a 2xx reply that could not be read: treat as billed).
+ * Why a row did not get a result. `uncertain` = transport failure, timeout or 5xx; it may have been billed.
+ * `rejected` = HTTP 4xx with billing unverified. `malformed` = fully received 2xx body with unusable data; treat
+ * as billed. Only `not_started` and `blank_identifier` mean this run dispatched no request for that row.
  */
 export type RowErrorCode = "uncertain" | "rejected" | "malformed" | "not_started" | "blank_identifier"
 
