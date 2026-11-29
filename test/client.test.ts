@@ -42,6 +42,19 @@ describe("handleSSEStream", () => {
     expect(onComplete).toHaveBeenCalledWith(summary)
   })
 
+  it("preserves Gemini status and response events with its existing complete event", async () => {
+    const { messages, errors, onComplete } = await read(stream([
+      event({ type: "status", message: "Thinking" }),
+      event({ type: "response", message: "Fictional assistant reply" }),
+      event({ type: "complete" }),
+    ]))
+    expect(messages.map(message => message.type)).toEqual(["status", "response"])
+    expect(messages[1].message).toBe("Fictional assistant reply")
+    expect(errors).toEqual([])
+    expect(onComplete).toHaveBeenCalledTimes(1)
+    expect(onComplete).toHaveBeenCalledWith(undefined)
+  })
+
   it("finalises the run when the stream ends early or breaks", async () => {
     const early = await read(stream([event({ type: "processing", rowId: "r1", message: "start" })]))
     expect(early.errors).toEqual(["The enrichment stream ended before the run completed"])

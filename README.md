@@ -89,8 +89,8 @@ Anthropic,"AI safety company creating reliable AI systems",Dario Amodei,Artifici
 ### Backend (API Routes)
 
 - **`/api/enrich`** - Main enrichment endpoint with streaming SSE
-  - Concurrent processing (10 rows at a time)
-  - Retry logic with exponential backoff (3 attempts)
+  - Up to 5 Answers requests in flight; one request per unique trimmed identifier
+  - No automatic paid retries; failed rows can be retried explicitly with a fresh estimate
   - Real-time progress updates
 
 - **`/api/chat`** - AI chat endpoint for data insights
@@ -111,10 +111,14 @@ Anthropic,"AI safety company creating reliable AI systems",Dario Amodei,Artifici
 ## ⚡ Key Features
 
 ### Concurrent Processing
-Processes 10 rows simultaneously for fast enrichment
+Processes up to 5 unique identifiers simultaneously. All selected fields are requested together, and duplicate rows share the result.
 
-### Retry Logic
-Automatic retry with exponential backoff (1s → 2s → 4s) for reliability
+### Request estimates and manual retries
+Before starting, the app shows the unique non-blank identifier count and estimated Olostep credits (20 per request). An optional request limit applies to this run only; it resets for a manual retry and is not a cumulative billing cap.
+
+Paid calls are never retried automatically. Network failures, incomplete transfers, timeouts and server errors may already have been billed. Known transport codes are shown without raw exception details; check the app server’s network settings before deciding whether to retry. Billing for rejected requests is unverified. A manual retry shows a new estimate and can incur another charge.
+
+Duplicate rows receive the same results in the table and CSV/JSON exports without an extra request. Blank identifiers are reported explicitly and never sent. Disconnecting stops new dispatch; already-started paid requests finish. Cancellation does not prove they were free.
 
 ### Real-time Updates
 Server-Sent Events (SSE) stream progress updates instantly
