@@ -2,6 +2,7 @@
 
 import { useState, useCallback } from "react"
 import type { EnrichmentState, EnrichmentField, CSVRow, SSEMessage } from "@/lib/types"
+import { applyEnrichmentMessage, finalizeUnresolved } from "@/lib/hooks/enrichment-reducer"
 
 const PRESET_FIELDS: EnrichmentField[] = [
   { id: "company_name", name: "Company Name", isPreset: true },
@@ -54,33 +55,20 @@ export function useEnrichment() {
   }, [])
 
   const updateResult = useCallback((message: SSEMessage) => {
+    setState((prev) => ({ ...prev, results: applyEnrichmentMessage(prev.results, message) }))
+  }, [])
+
+  /** Closes rows of the run that never ended (stream cut, request failed) as errors, so they can be retried. */
+  const finalizeRows = useCallback((rowIds: string[], code: "uncertain" | "not_started") => {
+    setState((prev) => ({ ...prev, results: finalizeUnresolved(prev.results, rowIds, code) }))
+  }, [])
+
+  /** Manual retry: put the given rows back to pending before the page sends them again. */
+  const prepareRetry = useCallback((rowIds: string[]) => {
     setState((prev) => {
-      const newResults = new Map(prev.results)
-
-      if (message.rowId) {
-        const existing = newResults.get(message.rowId) || {
-          rowId: message.rowId,
-          enrichments: {},
-          status: "pending" as const,
-        }
-
-        if (message.type === "result" && message.enrichments) {
-          existing.enrichments = { ...existing.enrichments, ...message.enrichments }
-          existing.status = "completed"
-        } else if (message.type === "field_complete" && message.fieldName) {
-          existing.status = "processing"
-        } else if (message.type === "processing") {
-          existing.status = "processing"
-        } else if (message.type === "error") {
-          existing.status = "error"
-          existing.error = message.error
-        }
-
-        newResults.set(message.rowId, { ...existing })
-      }
-
-      // Force new object to trigger re-render
-      return { ...prev, results: newResults }
+      const results = new Map(prev.results)
+      for (const rowId of rowIds) results.set(rowId, { rowId, enrichments: {}, status: "pending" })
+      return { ...prev, results, step: "enrichment", isProcessing: true }
     })
   }, [])
 
@@ -96,6 +84,8 @@ export function useEnrichment() {
     removeField,
     startEnrichment,
     updateResult,
+    prepareRetry,
+    finalizeRows,
     completeEnrichment,
     presetFields: PRESET_FIELDS,
   }

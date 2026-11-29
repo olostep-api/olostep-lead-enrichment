@@ -1,4 +1,5 @@
 // Core types for the enrichment app
+import type { RowErrorCode, RunSummary } from "@/lib/enrichment/contract"
 
 export interface CSVRow {
   id: string
@@ -16,6 +17,8 @@ export interface EnrichmentResult {
   enrichments: Record<string, any>
   status: "pending" | "processing" | "completed" | "error"
   error?: string
+  /** Why the row failed; `uncertain` means the request may have been billed. */
+  errorCode?: RowErrorCode
 }
 
 export interface EnrichmentState {
@@ -35,6 +38,10 @@ export interface SSEMessage {
   enrichments?: Record<string, any>
   message?: string
   error?: string
+  /** Row-level errors only. */
+  code?: RowErrorCode
+  /** `complete` only. */
+  summary?: RunSummary
 }
 
 export interface ChatMessage {

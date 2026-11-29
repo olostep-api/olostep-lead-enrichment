@@ -1,4 +1,5 @@
 import Papa from "papaparse"
+import { formatValue } from "@/lib/utils/values"
 
 export interface ParsedCSV {
   headers: string[]
@@ -49,7 +50,7 @@ export function convertToCSV(data: Array<Record<string, any>>): string {
     headers
       .map((header) => {
         const value = row[header]
-        const stringValue = typeof value === "string" ? value : JSON.stringify(value || "")
+        const stringValue = formatValue(value)
         return `"${stringValue.replace(/"/g, '""')}"`
       })
       .join(","),

@@ -1,6 +1,7 @@
 "use client"
 
 import { useState } from "react"
+import { formatValue, hasValue } from "@/lib/utils/values"
 import { Loader2, Check, AlertCircle, X, Eye } from "lucide-react"
 import type { CSVRow, EnrichmentField, EnrichmentResult } from "@/lib/types"
 
@@ -63,8 +64,8 @@ function DetailsModal({
                   {field.name}
                 </label>
                 <div className="w-full px-4 py-2 border border-gray-300 rounded-lg bg-gray-50 text-sm text-gray-900 break-words">
-                  {result?.enrichments?.[field.id] ? (
-                    String(result.enrichments[field.id])
+                  {hasValue(result?.enrichments?.[field.id]) ? (
+                    formatValue(result?.enrichments?.[field.id])
                   ) : (
                     <span className="text-gray-400 italic">No data</span>
                   )}
@@ -206,14 +207,14 @@ export function EnrichmentTable({ csvData, fields, selectedColumn, results, isPr
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-2">
                       {getStatusIcon(result?.status || "pending")}
-                      <span className={`px-2 py-0.5 rounded text-xs font-medium whitespace-nowrap ${getStatusBadge(result?.status || "pending")}`}>
+                      <span title={result?.error} className={`px-2 py-0.5 rounded text-xs font-medium whitespace-nowrap ${getStatusBadge(result?.status || "pending")}`}>
                         {result?.status || "pending"}
                       </span>
                     </div>
                   </td>
                   {fields.map((field) => {
                     const cellValue = result?.enrichments?.[field.id]
-                    const displayValue = cellValue ? String(cellValue) : "-"
+                    const displayValue = hasValue(cellValue) ? formatValue(cellValue) : "-"
 
                     return (
                       <td key={field.id} className="px-4 py-3 text-sm text-gray-700 max-w-xs">
